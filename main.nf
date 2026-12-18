@@ -1,9 +1,12 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl = 2
 
-params.reads  = "${HOME}/nf-data/sarek3-test/test_{1,2}.fastq.gz"
-params.ref    = "${HOME}/nf-data/sarek3-test/genome.fasta"
-params.outdir = "results"
+params.reads    = "${HOME}/nf-data/sarek3-test/test_{1,2}.fastq.gz"
+params.ref      = "${HOME}/nf-data/sarek3-test/genome.fasta"
+params.targets  = "${HOME}/nf-data/exome-targets/Twist_chr21.bed"
+params.snpeff_db  = "GRCh38.mane.1.5.ensembl"
+params.snpeff_dir = "${HOME}/nf-data/snpeff"
+params.outdir   = "results"
 
 process FASTP {
     tag "$sample"
@@ -123,7 +126,7 @@ process GATK_HAPLOTYPECALLER {
     container 'community.wave.seqera.io/library/gatk4-lite:4.7.0.0--79918b8b2632f4b1'
 
     input:
-    tuple val(sample), path(bam), path(bai)
+    tuple val(sample), path(bam), path(bai), path(targets)
     tuple path(fasta), path(fai), path(dict)
 
     output:
@@ -132,7 +135,31 @@ process GATK_HAPLOTYPECALLER {
     script:
     """
     gatk --java-options "-Xmx2g -XX:-UsePerfData" HaplotypeCaller \
-        -R ${fasta} -I ${bam} -O ${sample}.vcf.gz
+        -R ${fasta} -I ${bam} \
+        -L ${targets} -ip 100 \
+        -O ${sample}.vcf.gz
+    """
+}
+
+process SNPEFF {
+    tag "$sample"
+    publishDir "${params.outdir}/annotation", mode: 'copy'
+    container 'community.wave.seqera.io/library/snpeff:5.4.0c--e08ddc54579e82bd'
+
+    input:
+    tuple val(sample), path(vcf), path(tbi)
+    path db_dir
+
+    output:
+    tuple val(sample), path("${sample}.ann.vcf")
+    path "${sample}.snpEff_summary.html"
+
+    script:
+    """
+    zcat ${vcf} > input.vcf
+    snpEff -Xmx2g -dataDir ${db_dir} -csvStats ${sample}.snpEff_stats.csv \
+        -htmlStats ${sample}.snpEff_summary.html \
+        ${params.snpeff_db} input.vcf > ${sample}.ann.vcf
     """
 }
 
@@ -153,5 +180,13 @@ workflow {
         .combine(GATK_DICT.out)
         .map { fai, dict -> tuple(file(params.ref), fai, dict) }
 
-    GATK_HAPLOTYPECALLER(GATK_MARKDUP.out[0], ref_ch)
+    // Exome targets travel with each sample
+    targets_ch = Channel.fromPath(params.targets, checkIfExists: true)
+    hc_input = GATK_MARKDUP.out[0].combine(targets_ch)
+        .map { sample, bam, bai, targets -> tuple(sample, bam, bai, targets) }
+
+    GATK_HAPLOTYPECALLER(hc_input, ref_ch)
+
+    // Annotation: database directory is passed as a parameter
+    SNPEFF(GATK_HAPLOTYPECALLER.out, Channel.fromPath(params.snpeff_dir, checkIfExists: true))
 }
